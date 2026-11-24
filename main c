@@ -1,0 +1,299 @@
+#include "DSP28x_Project.h"
+
+/*
+ * Open-loop BLDC run test: ISO-F28027F (MD017A) + DRV8353RS-EVM.
+ * Replace the existing application main.c in CCS. Load from target reset.
+ * Power-cycle the driver before loading to restore the default 6x PWM mode.
+ * Secure the unloaded motor and use a current-limited bench supply.
+ * This bench test does not sample or limit motor phase current in software.
+ *
+ * CCS: resume, check TestState == 1 and NfaultHigh == 1, then set
+ * RunCommand = 1. Set it back to 0 to stop early. Reset after each run.
+ * Keep the target running during the test. Each trial times out in 10 seconds.
+ *
+ * TestState: 0 initializing, 1 ready, 2 running, 4 driver fault,
+ *            5 stopped, 9 timer fault.
+ * StopReason: 1 user stop, 2 timeout, 4 nFAULT, 11 timer failed to start.
+ * MotorStartBlocked: 0 none, 1 invalid duty or speed.
+ * StartupStage: 0 idle, 1 alignment, 2 speed ramp, 3 target dwell.
+ * CommandedRPM and SectorCount describe the electrical commands.
+ */
+
+#define SYSCLK_HZ        60000000UL
+#define PWM_PERIOD       1500U
+#define PWM_HZ           (SYSCLK_HZ / (2UL * PWM_PERIOD))
+#define TRIAL_CLOCKS     (30UL * SYSCLK_HZ)
+#define ALIGN_TICKS      (PWM_HZ / 4UL)
+#define RAMP_TICKS       (1UL * PWM_HZ)
+#define MOTOR_POLE_PAIRS 4UL
+#define START_RPM        10U
+
+enum {
+    STATE_INITIALIZING = 0,
+    STATE_READY = 1,
+    STATE_RUNNING = 2,
+    STATE_DRIVER_FAULT = 4,
+    STATE_STOPPED = 5,
+    STATE_CLOCK_FAULT = 9
+};
+
+volatile Uint16 RunCommand = 0;
+volatile Uint16 DutyPercent = 10;       /* accepted: 2 to 20 percent */
+volatile Uint16 MotorTargetRPM = 200;   /* accepted: 10 to 120 RPM */
+volatile Uint16 TestState, StopReason, MotorStartBlocked, NfaultHigh;
+volatile Uint16 StartupStage, Sector, ActiveDutyPercent, CommandedRPM;
+volatile Uint32 SectorCount;
+
+static volatile struct EPWM_REGS * const legs[3] = {
+    &EPwm1Regs, &EPwm2Regs, &EPwm3Regs
+};
+static const Uint16 sourceLeg[6] = {0, 0, 1, 1, 2, 2};
+static const Uint16 sinkLeg[6]   = {1, 2, 2, 0, 0, 1};
+
+static void coast(void)
+{
+    EALLOW;
+    EPwm1Regs.TZFRC.bit.OST = 1;
+    EPwm2Regs.TZFRC.bit.OST = 1;
+    EPwm3Regs.TZFRC.bit.OST = 1;
+    EDIS;
+
+    Sector = 0;
+    ActiveDutyPercent = 0;
+}
+
+static void stopTrial(Uint16 state, Uint16 reason)
+{
+    coast();
+    GpioDataRegs.GPBCLEAR.bit.GPIO34 = 1;
+    RunCommand = 0;
+    StartupStage = 0;
+    CommandedRPM = 0;
+    StopReason = reason;
+    TestState = state;
+}
+
+
+static void configureHardware(void)
+{
+    Uint16 i;
+    volatile struct EPWM_REGS *pwm;
+
+    EALLOW;
+    SysCtrlRegs.WDCR = 0x0068;
+    SysCtrlRegs.PCLKCR3.bit.GPIOINENCLK = 1;
+
+    /* EVM J1-10 ENABLE reaches GPIO34 on the MD017A. */
+    GpioDataRegs.GPBCLEAR.bit.GPIO34 = 1;
+    GpioCtrlRegs.GPBMUX1.bit.GPIO34 = 0;
+    GpioCtrlRegs.GPBDIR.bit.GPIO34 = 1;
+
+    SysCtrlRegs.CLKCTL.bit.INTOSC1OFF = 0;
+    SysCtrlRegs.CLKCTL.bit.OSCCLKSRCSEL = 0;
+    if (SysCtrlRegs.PLLSTS.bit.MCLKSTS) {
+        SysCtrlRegs.PLLSTS.bit.MCLKCLR = 1;
+    }
+    SysCtrlRegs.PLLSTS.bit.DIVSEL = 0;
+    SysCtrlRegs.PLLSTS.bit.MCLKOFF = 1;
+    SysCtrlRegs.PLLCR.bit.DIV = 12;
+    while (!SysCtrlRegs.PLLSTS.bit.PLLLOCKS) {}
+    SysCtrlRegs.PLLSTS.bit.MCLKOFF = 0;
+    SysCtrlRegs.PLLSTS.bit.DIVSEL = 2;
+
+    SysCtrlRegs.PCLKCR0.bit.TBCLKSYNC = 0;
+    SysCtrlRegs.PCLKCR1.bit.EPWM1ENCLK = 1;
+    SysCtrlRegs.PCLKCR1.bit.EPWM2ENCLK = 1;
+    SysCtrlRegs.PCLKCR1.bit.EPWM3ENCLK = 1;
+    SysCtrlRegs.PCLKCR3.bit.CPUTIMER0ENCLK = 1;
+
+    GpioDataRegs.GPACLEAR.all = 0x003FUL;
+    GpioCtrlRegs.GPAMUX1.all &= ~0x0FFFUL;
+    GpioCtrlRegs.GPADIR.all |= 0x003FUL;
+
+    /* EVM J1-16 nFAULT reaches ADCINA2/AIO2 on the stock MD017A. */
+    GpioCtrlRegs.AIODIR.bit.AIO2 = 0;
+    GpioCtrlRegs.AIOMUX1.bit.AIO2 = 0;
+
+    for (i = 0; i < 3U; ++i) {
+        pwm = legs[i];
+        pwm->TBCTL.all = 0;
+        pwm->TBCTL.bit.CTRMODE = 2;
+        pwm->TBCTL.bit.SYNCOSEL = 3;
+        pwm->TBPHS.half.TBPHS = 0;
+        pwm->TBPRD = PWM_PERIOD;
+        pwm->TBCTR = 0;
+        pwm->CMPCTL.all = 0;
+        pwm->CMPCTL.bit.SHDWAMODE = 1;
+        pwm->CMPA.half.CMPA = PWM_PERIOD / 50U;
+
+        pwm->AQCTLA.all = 0;
+        pwm->AQCTLA.bit.ZRO = 2;
+        pwm->AQCTLA.bit.PRD = 1;
+        pwm->AQCTLA.bit.CAU = 1;
+        pwm->AQCTLA.bit.CAD = 2;
+        pwm->AQCTLB.all = 0;
+        pwm->AQSFRC.bit.RLDCSF = 3;
+        pwm->AQCSFRC.all = 5U;
+        pwm->DBCTL.all = 0;
+
+        pwm->TZCTL.bit.TZA = 2;
+        pwm->TZCTL.bit.TZB = 2;
+        pwm->TZSEL.all = 0;
+        pwm->TZSEL.bit.OSHT5 = 1;  /* Missing clock */
+        pwm->TZSEL.bit.OSHT6 = 1;  /* Debugger halt */
+        pwm->TZFRC.bit.OST = 1;
+    }
+
+    EPwm1Regs.ETSEL.all = 0;
+    EPwm1Regs.ETSEL.bit.INTSEL = 1;
+    EPwm1Regs.ETSEL.bit.INTEN = 1;
+    EPwm1Regs.ETPS.bit.INTPRD = 1;
+    EPwm1Regs.ETCLR.bit.INT = 1;
+    GpioCtrlRegs.GPAMUX1.all |= 0x0555UL;
+    SysCtrlRegs.PCLKCR0.bit.TBCLKSYNC = 1;
+    EDIS;
+
+    CpuTimer0Regs.TCR.bit.TSS = 1;
+    CpuTimer0Regs.PRD.all = 0xFFFFFFFFUL;
+    CpuTimer0Regs.TPR.all = 0;
+    CpuTimer0Regs.TPRH.all = 0;
+    CpuTimer0Regs.TCR.bit.TIE = 0;
+    CpuTimer0Regs.TCR.bit.TRB = 1;
+    CpuTimer0Regs.TCR.bit.TSS = 0;
+}
+
+
+static Uint16 checkDriver(void)
+{
+    NfaultHigh = GpioDataRegs.AIODAT.bit.AIO2;
+    return NfaultHigh;
+}
+
+
+static void applySector(Uint16 step, Uint16 duty)
+{
+    volatile struct EPWM_REGS *source = legs[sourceLeg[step]];
+    volatile struct EPWM_REGS *sink = legs[sinkLeg[step]];
+
+    source->CMPA.half.CMPA = (PWM_PERIOD / 100U) * duty;
+    source->AQCSFRC.all = 4U;  /* high-side PWM, low-side off */
+    sink->AQCSFRC.all = 9U;    /* high-side off, low-side on */
+
+    EALLOW;
+    sink->TZCLR.bit.OST = 1;
+    source->TZCLR.bit.OST = 1;
+    EDIS;
+
+    Sector = step + 1U;
+    ++SectorCount;
+    ActiveDutyPercent = duty;
+}
+
+
+void main(void)
+{
+    Uint16 wakeDelay, duty = 0U, target = 0U;
+    Uint16 step = 0U, blank = 0U;
+    Uint32 started, tick = 0UL, nextEdge, dwell, rampAge, targetDwell = 0UL;
+    const Uint32 startDwell = (10UL * PWM_HZ) / (MOTOR_POLE_PAIRS * START_RPM);
+
+    DINT;
+    IER = 0;
+    IFR = 0;
+    RunCommand = 0U;
+    TestState = STATE_INITIALIZING;
+    StopReason = MotorStartBlocked = NfaultHigh = StartupStage = 0U;
+    Sector = ActiveDutyPercent = CommandedRPM = 0U;
+    SectorCount = 0UL;
+    configureHardware();
+
+    started = CpuTimer0Regs.TIM.all;
+    asm(" RPT #59 || NOP");
+    if (CpuTimer0Regs.TIM.all == started) {
+        stopTrial(STATE_CLOCK_FAULT, 11U);
+        for (;;) {}
+    }
+
+    /* Wake the driver with all six inputs low. */
+    GpioDataRegs.GPBSET.bit.GPIO34 = 1;
+    for (wakeDelay = 0U; wakeDelay < 5000U; ++wakeDelay) {
+        asm(" RPT #59 || NOP");
+    }
+    if (!checkDriver()) {
+        stopTrial(STATE_DRIVER_FAULT, 4U);
+        for (;;) {}
+    }
+    RunCommand = 0U;
+    TestState = STATE_READY;
+    EPwm1Regs.ETCLR.bit.INT = 1;
+    nextEdge = 0UL;
+
+    for (;;) {
+        if (!checkDriver()) {
+            stopTrial(STATE_DRIVER_FAULT, 4U);
+            break;
+        }
+        if (TestState == STATE_RUNNING) {
+            if (RunCommand != 1U) {
+                stopTrial(STATE_STOPPED, 1U);
+                break;
+            }
+            if (started - CpuTimer0Regs.TIM.all >= TRIAL_CLOCKS) {
+                stopTrial(STATE_STOPPED, 2U);
+                break;
+            }
+        }
+        if (!EPwm1Regs.ETFLG.bit.INT) {
+            continue;
+        }
+        EPwm1Regs.ETCLR.bit.INT = 1;
+
+        if (TestState == STATE_READY) {
+            if (RunCommand != 1U) {
+                continue;
+            }
+            duty = DutyPercent;
+            target = MotorTargetRPM;
+            if (duty < 2U || duty > 20U || target < START_RPM || target > 300U) {
+                MotorStartBlocked = 1U;
+                RunCommand = 0U;
+                continue;
+            }
+
+            MotorStartBlocked = 0U;
+            targetDwell = (10UL * PWM_HZ) / (MOTOR_POLE_PAIRS * target);
+            started = CpuTimer0Regs.TIM.all;
+            nextEdge = ALIGN_TICKS - 1UL;
+            StartupStage = 1U;
+            TestState = STATE_RUNNING;
+            applySector(0U, 2U);
+            continue;
+        }
+
+        ++tick;
+        if (blank != 0U) {
+            rampAge = tick - ALIGN_TICKS;
+            if (rampAge < RAMP_TICKS) {
+                StartupStage = 2U;
+                dwell = startDwell - ((startDwell - targetDwell) * rampAge)
+                                     / RAMP_TICKS;
+            } else {
+                StartupStage = 3U;
+                dwell = targetDwell;
+            }
+            CommandedRPM = (Uint16)((10UL * PWM_HZ) / (MOTOR_POLE_PAIRS * dwell));
+            applySector(step, duty);
+            nextEdge = tick + dwell - 1UL;
+            blank = 0U;
+        } else if (tick >= nextEdge) {
+            coast(); /* Reserve one PWM tick with all inputs low. */
+            ++step;
+            if (step == 6U) {
+                step = 0U;
+            }
+            blank = 1U;
+        }
+    }
+
+    for (;;) {}
+}
