@@ -26,3 +26,14 @@ Datasheets and references
 - Texas Instruments. DRV8353Rx-EVM User’s Guide — hardware connections, header tables and power-up procedure. The DRV8353RS-EVM product page also provides the board design files.
 - Robokits India. RMCS-1045 motor datasheet and electrical specifications and wiring variants.
 - Texas Instruments. C2000 Software Guide — F2802x bitfield support and legacy package coverage.
+
+
+
+[mcu]: https://www.ti.com/lit/ds/symlink/tms320f28027f.pdf
+[drv]: https://www.ti.com/lit/ds/symlink/drv8353r.pdf
+[evm]: https://www.ti.com/lit/ug/slvub79/slvub79.pdf
+[board]: https://www.ti.com/tool/DRV8353RS-EVM
+[motor]: https://download.robokits.co.in/downloads/rmcs_1045-03.pdf
+[listing]: https://robokits.co.in/motors/rhino-bldc-brushless-dc-motor/rhino-500w-48v-bldc-motors/rhino-nema34-500w-bldc-motor-with-hall-sensor
+[software]: https://software-dl.ti.com/C2000/docs/software_guide/others.html
+
