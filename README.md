@@ -1,11 +1,11 @@
 BLDC motor-control bench with the TI F28027F
 This repository documents the hardware and development setup for a corporate thesis on three-phase brushless DC motor control. A TI C2000 controller generates PWM signals, a DRV8353RS evaluation board switches the motor phases, and the motor’s three Hall signals provide rotor-position feedback. A host computer connects to the controller over Mini-USB for programming and debugging in Code Composer Studio (CCS).
-Hardware
-Component	Model	Role and documentation
-Controller	TI ISO-F28027F daughtercard with TMS320F28027F MCU	Runs the control firmware and reads feedback. MCU datasheet
-Inverter	TI DRV8353RS-EVM	Three-phase MOSFET bridge with an SPI-configurable gate driver and current sensing. Gate-driver datasheet · Board user guide
-Motor	Rhino Motion Controls RMCS-1045	NEMA 34 three-phase BLDC motor with Hall feedback. Motor datasheet · Supplier specifications
-Bench equipment	Host PC, Mini-USB data cable, current-limited DC supply, external 5 V Hall supply	The inverter DC bus and Hall supply have separate connections. Board connector diagram
+| Component | Model | Role and documentation |
+| --- | --- | --- |
+| Controller | TI ISO-F28027F daughtercard with TMS320F28027F MCU | Runs the control firmware and reads feedback. [MCU datasheet][mcu] |
+| Inverter | TI DRV8353RS-EVM | Three-phase MOSFET bridge with an SPI-configurable gate driver and current sensing. [Gate-driver datasheet][drv] · [Board user guide][evm] |
+| Motor | Rhino Motion Controls RMCS-1045 | NEMA 34 three-phase BLDC motor with Hall feedback. [Motor datasheet][motor] · [Supplier specifications][listing] |
+| Bench equipment | Host PC, Mini-USB data cable, current-limited DC supply, external 5 V Hall supply | The inverter DC bus and Hall supply have separate connections. [Board connector diagram][evm] |
 
 
 Motor voltage needs confirmation. The project notes identify a 24 V motor. Robokits lists the RMCS-1045 at 48 V nominal. Record the installed motor’s nameplate and confirm the winding variant before choosing a motor-drive voltage. The bench DC-bus voltage and current limit remain undocumented. Supplier specifications
